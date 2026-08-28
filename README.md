@@ -119,6 +119,29 @@ Pi config (`~/.pi/agent/mcp.json`), with the path to the installed binary writte
 (The binary lives at `.venv/bin/pyramidoc` after `uv sync`; find it with `which pyramidoc`
 if you installed it into your `PATH`.)
 
+A Pi skill (`~/.pi/agent/skills/pyramidoc/SKILL.md`) documents the CLI for agents.
+
+## CLI
+
+The same retrieval is available from the shell without the MCP server — handy for scripting
+and one-off lookups. `-s <store>` (and `-d <doc_id>` when the store holds several docs) come
+after the subcommand:
+
+```bash
+pyramidoc docs -s store                    # list indexed docs
+pyramidoc overview -s store                # global summary + table of contents
+pyramidoc search "<query>" -s store -k 10  # semantic search across all scales
+pyramidoc zoom <node_id> -s store          # heading + children (coarse→fine)
+pyramidoc node <node_id> -s store          # full text of any node
+pyramidoc page <n> -s store                # page text + elements; --image to render PNG
+pyramidoc element <el_id> -s store         # figure/text/table; --describe for vision
+pyramidoc ask "<question>" -s store -k 12  # end-to-end retrieval + LLM synthesis
+```
+
+`docs`/`overview`/`zoom`/`node`/`page` need no model config. `search`, `ask`, `element
+--describe` and `build` use your endpoint + model names, which you can set once with `pyramidoc setup`
+(writes `~/.config/pyramidoc/config.env`; env vars override it) instead of exporting them each time.
+
 ## Notes
 
 - **Compressed vs full PDF**: text extraction is identical, so the index (summaries,
@@ -127,5 +150,7 @@ if you installed it into your `PATH`.)
   the same retrieval quality.
 - Vision figure descriptions are **lazy** (`get_element describe=true`), so the build stays
   cheap; the description is generated on first request and can be cached.
+- `get_page` page text works from the stored index even if the source PDF is later moved or
+  deleted; only `with_image` requires the original file at its build-time location.
 - Search is in-memory cosine over the stacked embeddings — no external vector DB. A 200-page
   report is ~2k nodes × the embedding dim ≈ a few tens of MB, loaded once at server startup.

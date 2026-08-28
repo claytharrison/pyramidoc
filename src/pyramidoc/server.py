@@ -126,40 +126,7 @@ async def get_element(element_id: str, doc_id: str = "", describe: bool = False)
     "answer with an LLM grounded in them. Returns the answer plus source node ids and page ranges "
     "so you can zoom/get_page to verify."))
 async def ask(question: str, doc_id: str = "", k: int = 12) -> dict:
-    d, err = _doc(doc_id)
-    if err:
-        return err
-    qvec = await _retriever.embed_query(question)
-    hits = d.search(qvec, k=k)
-    ctx_parts: list[str] = []
-    sources: list[dict] = []
-    for h in hits:
-        tag = f"[{h.node.id}|L{h.node.level}|{h.node.kind}"
-        if h.node.section:
-            tag += f"|{h.node.section}"
-        if h.node.page_start is not None:
-            tag += f"|p{h.node.page_start + 1}"
-            if h.node.page_end != h.node.page_start:
-                tag += f"-{h.node.page_end + 1}"
-        tag += "]"
-        ctx_parts.append(f"{tag}\n{h.node.text}")
-        sources.append({"id": h.node.id, "level": h.node.level, "kind": h.node.kind,
-                        "section": h.node.section, "page_start": h.node.page_start,
-                        "page_end": h.node.page_end, "score": round(h.score, 4)})
-    context = "\n\n---\n\n".join(ctx_parts)
-    system = (
-        "You answer questions about a scientific report using ONLY the provided context, which is a "
-        "set of summaries/elements retrieved from a multiscale index. Each chunk is tagged with "
-        "[node_id|level|kind|section|page]. Cite the node id and page in your answer. If the context "
-        "is insufficient, say so and suggest which node id to zoom or which page to fetch. Be precise "
-        "with numbers, instrument names, and methods."
-    )
-    user = f"Question: {question}\n\nContext:\n{context[:12000]}"
-    answer = await _retriever.llm.chat(
-        [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        max_tokens=1200, temperature=0.2,
-    )
-    return {"question": question, "doc_id": d.doc_id, "answer": answer.strip(), "sources": sources}
+    return await _retriever.ask(question, doc_id or None, k)
 
 
 def main() -> None:

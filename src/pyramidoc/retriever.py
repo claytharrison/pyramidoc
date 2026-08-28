@@ -83,6 +83,15 @@ class DocStore:
             self._pdf = pymupdf.open(str(self.source_pdf))
         return self._pdf
 
+    def _try_open_pdf(self) -> pymupdf.Document | None:
+        if self._pdf is not None:
+            return self._pdf
+        try:
+            self._pdf = pymupdf.open(str(self.source_pdf))
+        except Exception:
+            return None
+        return self._pdf
+
     def search(self, qvec: np.ndarray, *, k: int = 10,
                min_level: int | None = None, max_level: int | None = None) -> list[Hit]:
         q = qvec / (np.linalg.norm(qvec) + 1e-9)
@@ -130,17 +139,28 @@ class DocStore:
 
     def get_page(self, page: int, *, with_image: bool = False, dpi: int = 130) -> dict:
         page_idx = page - 1
-        doc = self._open_pdf()
-        if page_idx < 0 or page_idx >= doc.page_count:
-            return {"error": f"page {page} out of range (1..{doc.page_count})"}
-        pg = doc[page_idx]
-        out: dict = {
-            "page": page, "section": _section_of(self.meta, page_idx),
-            "text": pg.get_text("text"), "elements": self._page_elements(page_idx),
-        }
+        total = self.meta.get("pages") or 0
+        if page_idx < 0 or page_idx >= total:
+            return {"error": f"page {page} out of range (1..{total})"}
+        text, image = self._read_page(page_idx, with_image, dpi)
+        out: dict = {"page": page, "section": _section_of(self.meta, page_idx),
+                     "text": text, "elements": self._page_elements(page_idx)}
         if with_image:
-            out["image_path"] = str(self._render_page(page_idx, dpi))
+            out["image_path"] = image or \
+                f"source PDF not found at {self.source_pdf}; cannot render page image"
         return out
+
+    def _read_page(self, page_idx: int, with_image: bool, dpi: int) -> tuple[str, str | None]:
+        pdf = self._try_open_pdf()
+        if pdf is None:
+            return self._assemble_page_text(page_idx), None
+        text = pdf[page_idx].get_text("text")
+        image = str(self._render_page(page_idx, dpi)) if with_image else None
+        return text, image
+
+    def _assemble_page_text(self, page_idx: int) -> str:
+        nodes = [n for n in self.by_level.get(0, []) if n.page_start == page_idx]
+        return "\n".join((n.text or "") for n in nodes)
 
     def _render_page(self, page_idx: int, dpi: int) -> Path:
         doc = self._open_pdf()
@@ -202,3 +222,42 @@ class Retriever:
     async def embed_query(self, query: str) -> np.ndarray:
         emb = await self.llm.embed([query])
         return np.array(emb[0], dtype=np.float32)
+
+    async def ask(self, question: str, doc_id: str | None = None, k: int = 12) -> dict:
+        d = self.resolve_doc(doc_id)
+        if d is None:
+            if not self.docs:
+                return {"error": "no documents indexed"}
+            return {"error": f"specify doc_id; available: {list(self.docs)}"}
+        qvec = await self.embed_query(question)
+        hits = d.search(qvec, k=k)
+        ctx_parts: list[str] = []
+        sources: list[dict] = []
+        for h in hits:
+            n = h.node
+            tag = f"[{n.id}|L{n.level}|{n.kind}"
+            if n.section:
+                tag += f"|{n.section}"
+            if n.page_start is not None:
+                tag += f"|p{n.page_start + 1}"
+                if n.page_end != n.page_start:
+                    tag += f"-{n.page_end + 1}"
+            tag += "]"
+            ctx_parts.append(f"{tag}\n{n.text}")
+            sources.append({"id": n.id, "level": n.level, "kind": n.kind,
+                            "section": n.section, "page_start": n.page_start,
+                            "page_end": n.page_end, "score": round(h.score, 4)})
+        context = "\n\n---\n\n".join(ctx_parts)
+        system = (
+            "You answer questions about a scientific report using ONLY the provided context, which is a "
+            "set of summaries/elements retrieved from a multiscale index. Each chunk is tagged with "
+            "[node_id|level|kind|section|page]. Cite the node id and page in your answer. If the context "
+            "is insufficient, say so and suggest which node id to zoom or which page to fetch. Be precise "
+            "with numbers, instrument names, and methods."
+        )
+        user = f"Question: {question}\n\nContext:\n{context[:12000]}"
+        answer = await self.llm.chat(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            max_tokens=1200, temperature=0.2,
+        )
+        return {"question": question, "doc_id": d.doc_id, "answer": answer.strip(), "sources": sources}

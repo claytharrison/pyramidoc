@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 import time
@@ -138,7 +139,7 @@ def _group_text(group: list[Node]) -> str:
     return "\n".join(f"[{labels[i]}]: {c.text}" for i, c in enumerate(group))
 
 
-def _span(group: list[Node]) -> tuple[int, int]:
+def _page_span(group: list[Node]) -> tuple[int, int]:
     starts = [c.page_start for c in group if c.page_start is not None]
     ends = [c.page_end for c in group if c.page_end is not None]
     return (min(starts) if starts else 0, max(ends) if ends else 0)
@@ -151,7 +152,7 @@ async def _merge_group(llm: LLMClient, group: list[Node], level: int, idx: int,
         [{"role": "system", "content": _MERGE_SYSTEM}, {"role": "user", "content": user}],
         max_tokens=500, temperature=0.2,
     )).strip()
-    pstart, pend = _span(group)
+    pstart, pend = _page_span(group)
     sections = [c.section for c in group if c.section]
     return Node(
         id=f"L{level}:{idx:05d}", level=level, kind="merge", doc_id=doc_id,
@@ -206,9 +207,17 @@ def _build_layout(levels: dict[int, int]) -> list[dict]:
     return layout
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _write_store(doc_dir: Path, doc_id: str, doc_meta: DocMeta, all_nodes: list[Node],
                  root: Node, emb: np.ndarray, ids: list[str], config: Config,
-                 t0: float) -> None:
+                 t0: float, source_sha256: str, source_size: int) -> None:
     by_level: dict[int, list[Node]] = {}
     for n in all_nodes:
         by_level.setdefault(n.level, []).append(n)
@@ -228,6 +237,7 @@ def _write_store(doc_dir: Path, doc_id: str, doc_meta: DocMeta, all_nodes: list[
         "summary_model": config.chat_model, "levels": _build_layout(levels_count),
         "node_count": len(all_nodes), "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "build_seconds": round(time.time() - t0, 1),
+        "source": {"path": doc_meta.source_path, "sha256": source_sha256, "size": source_size},
     }
     (doc_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False))
 
@@ -264,7 +274,10 @@ async def build(pdf_path: Path, store_dir: Path, config: Config, *,
         ids = [n.id for n in all_nodes]
 
         _log("writing store ...")
-        _write_store(doc_dir, doc_id, doc_meta, all_nodes, root, emb, ids, config, t0)
+        source_sha256 = _sha256(pdf_path)
+        source_size = pdf_path.stat().st_size
+        _write_store(doc_dir, doc_id, doc_meta, all_nodes, root, emb, ids, config, t0,
+                     source_sha256, source_size)
 
         levels_count: dict[int, int] = {}
         for n in all_nodes:
@@ -272,6 +285,7 @@ async def build(pdf_path: Path, store_dir: Path, config: Config, *,
         manifest.setdefault("docs", {})[doc_id] = {
             "title": doc_meta.title, "source_pdf": doc_meta.source_path,
             "pages": doc_meta.page_count, "doc_id": doc_id, "root_id": root.id,
+            "source": {"path": doc_meta.source_path, "sha256": source_sha256, "size": source_size},
             "node_count": len(all_nodes), "levels": _build_layout(levels_count),
         }
         write_manifest(store_dir, manifest)

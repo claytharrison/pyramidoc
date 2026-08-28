@@ -141,7 +141,7 @@ def parse_pdf(
         creator=m.get("creator", ""),
         page_count=doc.page_count,
         toc=toc,
-        source_path=str(path),
+        source_path=str(path.resolve()),
     )
 
     zoom = render_dpi / 72.0
